@@ -450,3 +450,255 @@ Post-load checks confirm that the warehouse contains exactly the approved batch 
 **Scope limitation:** This stage does not clean, standardize, reclassify, or derive new business values. Any issue found after loading is reported and handled under Section 8, not corrected in place.
 
 ---
+
+# 6. Load Metadata and Log Specification
+
+Every load attempt writes one `etl_load_log` row per target table and one `etl_batch_control` row per batch. An attempt that fails before the transaction opens writes a single `BATCH` row describing the failure.
+
+| Field | Purpose | Example or format |
+|---|---|---|
+| `load_run_id` | Unique identifier of the load attempt | `CITICARE_LOAD_20261114_9f21c4a1` |
+| `transformation_run_id` | Link to the Stage 2 run that produced the input | `CITICARE_TRANS_20261114_3d209da2` |
+| `parent_extraction_run_id` | Link to the Stage 1 run, retained for lineage | `CITICARE_EXT_20261114_3d209da2` |
+| `batch_id` | Batch being loaded | `BATCH_3d209da2` |
+| `batch_window` | Date range covered by the batch | `FULL LOAD 2026-11-14` |
+| `table_name` | Target table being written | `fact_schedule` |
+| `load_type` | Full or incremental load | `INCREMENTAL` |
+| `load_start_ts` | When the table load started | `2026-11-14 17:00:02` UTC |
+| `load_end_ts` | When the table load ended | `2026-11-14 17:00:19` UTC |
+| `load_duration_sec` | Time taken to load the table | `17` |
+| `records_received` | Rows received from the handover for the table | `29` |
+| `records_inserted` | New rows written | `29` |
+| `records_updated` | Existing rows changed or moved to this batch | `0` |
+| `records_unchanged` | Rows that already matched the warehouse and needed no write | `0` |
+| `records_versions_inserted` | Extra SCD Type 2 versions created | `0` |
+| `records_rejected` | Rows that failed to load | `0` |
+| `status` | Result for the table | `SUCCESS` |
+| `pre_load_result` | Outcome of the pre-load checks | `PASS` |
+| `post_load_result` | Outcome of the post-load checks | `PASS` |
+| `error_code` | Failure or rejection reason, if any | `NULL`, `SQLITE_BUSY`, `ORPHAN_DIMENSION` |
+| `error_message` | Concise error description | `NULL` when successful |
+| `load_code_version` | Version of the load code | `LOD-1.0.0` |
+| `db_path` | Warehouse file used | `Data_Pipelines/Loading/data/citicare_warehouse.db` |
+| `snapshot_path` | Pre-batch recovery point | `snapshots/citicare_warehouse_pre_BATCH_3d209da2_CITICARE_LOAD_20261114_9f21c4a1.db` |
+| `transaction_id` | Internal attempt identifier | `TX_9f21c4a1_170002` |
+| `published` | Whether the batch is visible to report users | `0` or `1` |
+| `published_at` | Publication timestamp | ISO 8601 UTC |
+| `duration_seconds` | Total batch duration | `24` |
+
+### Use of Load Metadata and Logs
+
+- **Monitoring:** status, start and end timestamps, duration, and inserted/updated counts show whether the monthly load completed and how the warehouse is growing.
+- **Troubleshooting:** `error_code` and `error_message` separate lock and I/O failures (`SQLITE_BUSY`, `SQLITE_FULL`, `SQLITE_IOERR`) from data failures (`SCHEMA_MISMATCH`, `ORPHAN_DIMENSION`).
+- **Auditing:** `load_run_id`, `transformation_run_id`, `parent_extraction_run_id`, `batch_id`, and code version provide a complete chain from source extraction to warehouse row.
+- **Data lineage:** `batch_id` on every fact row and `load_batch_id` on every dimension row identifies which approved batch created or changed the row.
+- **Recovery:** a failed batch can be located by `batch_id` and `load_run_id`, its snapshot identified from `snapshot_path`, and the same batch retried without duplicate facts or duplicate SCD Type 2 versions.
+
+---
+
+# 7. Log Retention, Rejected Data, and Access
+
+## 7.1 Retention and Storage
+
+| Item | Specification |
+|---|---|
+| Operational load log retention | 12 months, aligned with the Stage 1 and Stage 2 operational log retention |
+| Audit record retention | 24 months for `etl_load_log` and `etl_batch_control`, because they establish warehouse lineage |
+| Log location | `Data_Pipelines/Loading/logs/` (`load.log`, `validate.log`, `handover.log`), with `logs/audit/<year>/` for per-batch JSON evidence |
+| Database log tables | `etl_load_log`, `etl_batch_control`, and `etl_reject` in the warehouse |
+| Rejected record location | `Data_Pipelines/Loading/rejects/BATCH_<id>_rejects.csv` plus the `etl_reject` table |
+| Rejected record retention | 12 months, or longer while an investigation, audit, or recovery is open |
+| Snapshot retention | 30 days for routine monthly snapshots, or until the next successful full refresh |
+| Archiving | Completed audit records are archived by year; archived files remain readable and traceable |
+| Deletion | Only authorized personnel may delete logs, rejects, or snapshots, and only after the retention period and when no open investigation, audit, or recovery needs them. The monthly load maintenance process reviews retention, and the System Administrator executes and records each deletion in `handover.log` |
+| Backup | A pre-batch snapshot is mandatory before every load; a full database backup is required before a full refresh |
+
+The load must not delete logs, rejected records, or snapshots before the defined retention period or while they are still needed for troubleshooting, auditing, or recovery.
+
+## 7.2 Access Permissions
+
+| Role | Permissions |
+|---|---|
+| Load service account `CITICARE\svc_etl` | Read the approved Stage 2 handover; read/write the warehouse, snapshots, and load logs; insert into `etl_*` tables |
+| Authorized developers and maintainers | Read logs, rejects, and snapshots; investigate failures; change load code through the approved release process |
+| System administrator or database administrator | Manage file permissions, storage, archiving, snapshots, and approved deletion |
+| Designated reviewer or auditor | Read load evidence and lineage records for approved review and audit |
+| Report users and dashboards | Read-only access to published views; no access to `stg_*`, `etl_*`, or reject files |
+
+Report connections open the database with `PRAGMA query_only = ON` and never use the load account.
+
+## 7.3 Rejected Data Handling
+
+- A record that cannot be written is inserted into `etl_reject` with `batch_id`, `table_name`, `source_pk`, `column_name`, `raw_value`, `reason_code`, `reason`, and `rejected_at`.
+- A rejected record is **not** a Stage 2 rejection. Stage 2 rejections never reach this stage.
+- `raw_value` is limited to the failing field and truncated to 200 characters to avoid copying health details into logs.
+- Rejected records are counted in `records_rejected` and must reconcile with the `etl_reject` row count.
+- Rejects are never edited in place. A corrected record is loaded through a new approved Stage 2 batch.
+
+## 7.4 Snapshot Rules
+
+- The snapshot is created with the SQLite backup API after `PRAGMA wal_checkpoint(TRUNCATE)` and is verified with `PRAGMA integrity_check`.
+- The snapshot filename is `citicare_warehouse_pre_<batch_id>_<load_run_id>.db` and is recorded in `etl_load_log.snapshot_path`.
+- A pre-load failure that is already fatal skips snapshot creation, so a rejected attempt never leaves an orphan file.
+- A snapshot is restored only for a failed or forced rerun of the same batch, and the restore event is written to `handover.log`.
+- Snapshots are not used as a reporting source and are never exposed to report users.
+
+---
+
+# 8. Load Acceptance, Rollback, and Completion Rules
+
+## 8.1 Automatic Approval
+
+A batch is marked `APPROVED` and published automatically when:
+
+- All critical pre-load checks (L-PRE-01 to L-PRE-10) pass.
+- The transaction commits successfully.
+- All critical post-load checks (L-POST-01 to L-POST-10) pass.
+- Record reconciliation is exact for every table.
+- There are no `LATE_ARRIVING` or `ORPHAN_DIMENSION` flags and no non-critical warnings.
+- `etl_batch_control.published` is set to `1` and `published_at` is recorded.
+
+## 8.2 Manual Review
+
+Manual review is required when:
+
+- A non-critical check returns `WARNING`.
+- A fact is loaded against the Unknown dimension member and flagged `ORPHAN_DIMENSION`.
+- A late-arriving record is flagged.
+- A count difference is within tolerance: at most 0.5% of the batch, with an absolute floor of 1 row for batches under 200 rows, and the cause is explained.
+- The WAL or file-size warning fires but the data checks pass.
+
+The batch is committed but **not published**. The Project Owner or designated Data Quality Reviewer must approve publication. The reviewer records the decision in `handover.log`; approval sets `published = 1` without changing the loaded data.
+
+## 8.3 Rejection or Failure
+
+A batch is `REJECTED` or `FAILED` when:
+
+- A critical pre-load check fails.
+- A critical post-load check fails.
+- Record reconciliation does not balance.
+- The transaction cannot commit.
+- The load exceeds the 10-minute limit.
+
+Pipeline action:
+
+1. `ROLLBACK` the open transaction.
+2. If a commit already occurred, restore the pre-batch snapshot and verify `PRAGMA integrity_check`.
+3. Write the failure to `etl_load_log` and `handover.log` with `error_code` and `error_message`.
+4. Retry automatically only for transient lock or I/O errors: **maximum 2 retries**, **15 minutes apart**.
+5. Do not retry schema, handover, or reconciliation failures. Those require correction and a new approved Stage 2 batch or an approved code fix.
+6. Notify the Project Owner, Data Quality Reviewer, System Administrator, and report owners through the project distribution list.
+
+## 8.4 Completion and Handover
+
+When a batch is accepted:
+
+- `etl_batch_control.final_status` is set to `APPROVED` and `published = 1`.
+- `etl_load_log` reports the final status, record counts, batch window, load duration, and code version.
+- Report views (`vw_current_resident`, `vw_schedule_detail`, `vw_condition_detail`) reflect the new batch.
+- A completion record is written to `Data_Pipelines/Loading/logs/handover.log` and `logs/audit/<year>/LOAD_<batch_id>_<load_run_id>.json`.
+- Downstream users are notified that new data is available, with the batch ID, batch window, publication timestamp, and any manual-review note.
+
+## 8.5 Decision Rules
+
+| Overall condition | Acceptance decision | Pipeline action |
+|---|---|---|
+| All critical checks pass and reconciliation matches | `APPROVED` | Mark batch complete, publish views, notify users |
+| One or more non-critical warnings, or a difference within tolerance | `MANUAL REVIEW` | Commit but hold publication, notify the reviewer |
+| One or more critical checks fail | `REJECTED` | Roll back, restore the snapshot if needed, stop, notify owners |
+| Transient lock or I/O failure | `FAILED` (retryable) | Retry up to 2 times, 15 minutes apart |
+| Schema, handover, or reconciliation failure | `FAILED` (non-retryable) | Stop and require correction and a new approved batch |
+
+## 8.6 Expected Output (Baseline Batch)
+
+The following output is produced by loading the approved baseline batch `BATCH_3d209da2` (transformation run `CITICARE_TRANS_20261114_3d209da2`, window `FULL LOAD 2026-11-14`) into a warehouse at schema version 4. Timestamps, run IDs, and file names change on every run; the counts are the acceptance expectation for this batch.
+
+```text
+CitiCare Stage 3 - Data Load
+batch_id                BATCH_3d209da2
+transformation_run_id   CITICARE_TRANS_20261114_3d209da2
+batch_window            FULL LOAD 2026-11-14
+database                Data_Pipelines/Loading/data/citicare_warehouse.db
+code_version            LOD-1.0.0
+
+Pre-load checks
+  L-PRE-01   PASS     Target connection and write permission
+  L-PRE-02   PASS     Handover status
+  L-PRE-03   PASS     Handover completeness and integrity
+  L-PRE-04   PASS     Schema match
+  L-PRE-05   PASS     Input record count match
+  L-PRE-06   PASS     Duplicate batch check
+  L-PRE-07   PASS     Target schema version
+  L-PRE-08   PASS     Storage availability
+  L-PRE-09   PASS     Pre-batch snapshot
+  L-PRE-10   PASS     Stale batch state
+  L-PRE-11   PASS     Clock and timezone
+  L-PRE-12   PASS     WAL size
+
+Post-load checks
+  L-POST-01  PASS     Record reconciliation
+  L-POST-02  PASS     Batch row count
+  L-POST-03  PASS     Primary-key uniqueness
+  L-POST-04  PASS     Referential integrity
+  L-POST-05  PASS     Required columns not null
+  L-POST-06  PASS     Aggregate reconciliation
+  L-POST-07  PASS     SCD Type 2 history integrity
+  L-POST-08  PASS     Load completion and errors
+  L-POST-09  PASS     Rejection reconciliation
+  L-POST-10  PASS     Publication state
+  L-POST-11  PASS     WAL and file size
+  L-POST-12  PASS     Late-arriving and unknown-member flags
+
+Record counts
+  table                  recv    ins    upd   unch   rej
+  dim_purok                 6      6      0      0     0
+  dim_resident             14     14      0      0     0
+  dim_condition             8      8      0      0     0
+  fact_condition            8      8      0      0     0
+  fact_schedule            29     29      0      0     0
+  BATCH                    57     57      0      0     0
+
+Decision                APPROVED
+```
+
+| Warehouse result | Expected value |
+|---|---|
+| `etl_batch_control.final_status` | `APPROVED` |
+| `etl_batch_control.published` | `1` |
+| `dim_purok` rows (including the Unknown member) | 7 |
+| `dim_resident` rows (14 current versions plus the Unknown member) | 15 |
+| `dim_resident` current rows for real residents | 14 |
+| `dim_condition` rows (including the Unknown member) | 9 |
+| `fact_condition` rows for the batch | 8 |
+| `fact_schedule` rows for the batch | 29 |
+| `vw_current_resident` rows | 14 |
+| `vw_schedule_detail` rows | 29 |
+| `vw_condition_detail` rows | 8 |
+| `PRAGMA foreign_key_check` | 0 rows |
+| `PRAGMA integrity_check` | `ok` |
+
+A second run of the same batch without `--force` is blocked by `L-PRE-06` and exits with code `2`; the published batch control row is unchanged. A rerun with `--force` restores the pre-batch snapshot, reloads the batch in one transaction, and leaves every count above unchanged.
+
+---
+
+# 9. Common Load Problems and Mitigation
+
+| Problem | Possible cause | Impact | Mitigation |
+|---|---|---|---|
+| `database is locked` (`SQLITE_BUSY`) | A report query, the OneDrive sync client, or a second load process holds a write lock | The load stops before or during the transaction | Use `BEGIN IMMEDIATE` with a bounded `busy_timeout`, run one loader at a time, keep the database out of a live sync folder, and schedule the load off-peak |
+| Cloud-sync file lock or replacement | The warehouse sits in a OneDrive-synced directory | The file can be locked or replaced mid-transaction, causing I/O errors or corruption | Exclude `data/`, `snapshots/`, and `logs/` from sync or move the warehouse to local storage; verify with `PRAGMA integrity_check` before each load |
+| Partial load after a crash | Autocommit, a commit per table, or a killed process | The warehouse can hold a half-loaded batch and inconsistent counts | Load the whole batch in one transaction, keep WAL enabled, roll back on failure, and restore the pre-batch snapshot if a commit is suspect |
+| Duplicate fact rows after a rerun | Facts appended without a batch reset | Inflated schedule and condition counts | Delete facts by `batch_id` before insert; keep natural keys unique; block a second run of a `SUCCESS` batch |
+| Duplicate current resident versions | SCD Type 2 close-and-insert ran twice | Two `is_current = 1` rows for one resident and double-counted residents | Partial unique index on current rows, snapshot restore before a forced rerun, and an explicit no-op when `row_hash` is unchanged |
+| Foreign key violation | A fact is loaded before its dimension, or a dimension row is missing | The load fails or facts point to nothing | Load dimensions first, seed `-1` Unknown members, and run `PRAGMA foreign_key_check` before commit |
+| Row-by-row inserts are too slow | A Python loop issuing one `INSERT` per row | The load exceeds the 10-minute budget | Use `executemany`, one transaction, and defer non-essential index creation during a full refresh |
+| Disk full or oversized WAL | Long-running transaction, large batch, or no checkpoint | `SQLITE_FULL` or an unmanageable journal | Check free space before loading, checkpoint and truncate the WAL, retain snapshots for a limited period, and alert on file growth |
+| Schema drift in the handover | A Stage 2 column is renamed, removed, or retyped | The load writes the wrong values or fails midway | Fail the critical schema check before writing; never guess or add missing columns in this stage |
+| Type-affinity surprise in SQLite | A value such as `007` or an empty string is stored with an unexpected affinity | IDs or codes compare incorrectly, or a `CHECK` fails late | Use `STRICT` tables, explicit Python casts, `CHECK` constraints, and validate staged values before merge |
+| Stale or inconsistent snapshot | Snapshot taken while a write transaction was open | A restore would bring back an inconsistent warehouse | Checkpoint the WAL, take the snapshot with the backup API, and verify `PRAGMA integrity_check` on the copy |
+| CSV encoding or delimiter problem | A BOM, a non-UTF-8 file, or an embedded delimiter | Rows are misread and counts do not reconcile | Read as UTF-8 with BOM handling, use the `csv` module, compare parsed rows to manifest counts, and fail the batch on a mismatch |
+| Report query blocks the load | A long read runs while the load needs the write lock | The load times out or report users see stale data | Use WAL so readers do not block the writer, cap query time, and run the load outside reporting hours |
+| Unknown-member row hides a real data problem | Facts quietly fall back to `-1` | Reports include a vague "Unknown" category | Flag every `ORPHAN_DIMENSION` row, route the batch to manual review, and never treat the fallback as a silent success |
+| Load marked successful without publication | `etl_load_log` was written but `etl_batch_control` was not updated | Users do not see the new data, or the batch is loaded twice | Update the batch control row inside the same transaction and verify `published = 1` in the finalize step |
+
+---
