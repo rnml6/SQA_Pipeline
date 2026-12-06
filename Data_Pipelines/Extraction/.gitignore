@@ -2,3 +2,11 @@
 __pycache__/
 /data/
 /logs/
+/quarantine/*
+!/quarantine/.gitkeep
+/import/*
+!/import/.gitkeep
+!/import/README.md
+/exclusions/
+/exclusion/*
+!/exclusion/.gitkeep

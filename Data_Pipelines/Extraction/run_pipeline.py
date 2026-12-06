@@ -1,8 +1,6 @@
 """Run EXT-001 through EXT-004 with terminal-only results."""
 
 import argparse
-import json
-import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -10,14 +8,13 @@ from pathlib import Path
 from ext001_extract import (
     CHECKPOINT_FILE,
     HANDOVER_DIR,
-    INPUT_DIR,
-    SourceConnectivityError,
-    check_source_connectivity,
-    export_from_postgresql,
+    IMPORT_DIR,
+    SourceFileError,
+    check_import_folder,
     read_csv_datasets,
 )
-from ext002_incremental import filter_incremental, save_checkpoint
-from ext003_validate import attach_reconciliation, validate
+from ext002_incremental import read_checkpoint, save_checkpoint, select_incremental
+from ext003_validate import attach_incremental_checks, attach_reconciliation, validate
 from ext004_handover import acceptance, approve_handover, write_result
 
 EXIT_CODES = {
@@ -38,6 +35,7 @@ def terminal_summary(result):
         "records_read": metadata.get("records_read", {}),
         "records_extracted": metadata.get("records_extracted", {}),
         "records_rejected": metadata.get("records_rejected", {}),
+        "records_excluded": metadata.get("records_excluded", {}),
         "extraction_window": metadata.get("extraction_window", {}),
         "validation_status": validation.get("status"),
         "validation_errors": validation.get("errors", []),
@@ -45,6 +43,8 @@ def terminal_summary(result):
         "error_message": metadata.get("error_message"),
         "extraction_duration_seconds": metadata.get("extraction_duration_seconds"),
         "handover": result.get("handover"),
+        "quarantine": metadata.get("quarantine"),
+        "exclusions": metadata.get("exclusions"),
         "log_directory": "logs",
     }
 
@@ -55,13 +55,14 @@ def print_terminal_summary(summary):
             "status", "pipeline_run_id", "files", "extraction_window",
         ],
         "Record Counts": [
-            "records_read", "records_extracted", "records_rejected",
+            "records_read", "records_extracted", "records_rejected", "records_excluded",
         ],
         "Validation Summary": [
             "validation_status", "validation_errors", "validation_warnings",
         ],
         "Handover Summary": [
-            "error_message", "extraction_duration_seconds", "handover", "log_directory",
+            "error_message", "extraction_duration_seconds", "handover", "quarantine", "exclusions",
+            "log_directory",
         ],
     }
 
@@ -86,44 +87,46 @@ def print_terminal_summary(summary):
             print(str(field).ljust(width) + f"  {value}")
 
 
-def run(input_dir=INPUT_DIR, handover_dir=HANDOVER_DIR,
-        checkpoint_file=CHECKPOINT_FILE, export_source=True,
-        full_load=False):
-    """Extract, validate, and publish the approved handover.
+def run(import_dir=IMPORT_DIR, handover_dir=HANDOVER_DIR,
+        checkpoint_file=CHECKPOINT_FILE, full_load=False):
+    """Read the import folder, validate, and publish the approved handover.
 
-    The handover contains only the incremental records selected by the previous
-    successful extraction boundary. ``full_load`` deliberately ignores that
-    boundary for an initial load or a controlled full reload.
+    The user places the required CSV exports in the import folder. The handover
+    contains only the incremental records selected by the previous successful
+    extraction boundary. ``full_load`` deliberately ignores that boundary for an
+    initial load or a controlled full reload.
     """
     started_at = datetime.now(timezone.utc).isoformat()
     records = {}
-    connectivity = None
+    rejected_rows = {}
+    source_check = None
     try:
-        if export_source:
-            database_url = (
-                os.getenv("CITICARE_DATABASE_URL")
-                or os.getenv("SUPABASE_DB_URL")
-                or os.getenv("DATABASE_URL")
-            )
-            connectivity = check_source_connectivity(database_url)
-            if connectivity["status"] != "PASS":
-                raise SourceConnectivityError(connectivity)
-            export_from_postgresql(database_url, input_dir)
-        records = read_csv_datasets(input_dir)
+        source_check = check_import_folder(import_dir)
+        if source_check["status"] != "PASS":
+            raise SourceFileError(source_check)
+        records = read_csv_datasets(import_dir)
         records_read = {name: len(rows) for name, rows in records.items()}
-        validation = validate(records, connectivity)
-        if full_load:
+        validation = validate(records, source_check, rejected_rows)
+        exclusions = {}
+        incremental_rejections = {}
+        previous = None
+        if full_load or validation["errors"]:
             incremental, warnings = records, []
         else:
-            incremental, warnings = filter_incremental(records, checkpoint_file)
+            previous = read_checkpoint(checkpoint_file)
+            incremental, warnings = select_incremental(
+                records, previous, exclusions, incremental_rejections
+            )
+            if previous:
+                attach_incremental_checks(validation, incremental, previous, warnings)
+            rejected_rows.update(incremental_rejections)
         records_extracted = {name: len(rows) for name, rows in incremental.items()}
-        validation = attach_reconciliation(validation, records_read, records_extracted)
+        if not validation["errors"]:
+            validation = attach_reconciliation(
+                validation, records_read, records_extracted,
+                rejected_rows, exclusions,
+            )
         status = acceptance(validation, warnings)
-        previous = None
-        if Path(checkpoint_file).exists():
-            previous = json.loads(
-                Path(checkpoint_file).read_text(encoding="utf-8")
-            ).get("last_successful_extraction")
         extraction_window = {
             "previous_successful_extraction": previous,
             "current_extraction": started_at,
@@ -132,23 +135,24 @@ def run(input_dir=INPUT_DIR, handover_dir=HANDOVER_DIR,
         path, run_id, metadata = write_result(
             handover_dir, status, records_read, records_extracted, validation,
             started_at, extraction_window,
-            records=records, incremental=incremental, input_dir=input_dir,
+            records=records, incremental=incremental, import_dir=import_dir,
+            rejected_rows=rejected_rows, exclusions=exclusions,
         )
         if status == "APPROVED":
             save_checkpoint(checkpoint_file, metadata["extraction_end_timestamp"], run_id)
         return {"status": status, "handover": str(path), "metadata": metadata}
-    except SourceConnectivityError as error:
+    except SourceFileError as error:
         records_read = {name: len(rows) for name, rows in records.items()}
         check = error.check
         path, _, metadata = write_result(
-            handover_dir, "FAILED", records_read, {},
+            handover_dir, "REJECTED", records_read, {},
             {"status": "FAIL", "checks": [check], "errors": [check["detail"]],
              "warnings": []},
             started_at, {"previous_successful_extraction": None,
                          "current_extraction": started_at, "full_load": full_load},
-            "CONNECTION_ERROR", records=records, incremental={}, input_dir=input_dir,
+            "CSV_READ_ERROR", records=records, incremental={}, import_dir=import_dir,
         )
-        return {"status": "FAILED", "handover": str(path), "metadata": metadata}
+        return {"status": "REJECTED", "handover": str(path), "metadata": metadata}
     except (FileNotFoundError, ValueError) as error:
         records_read = {name: len(rows) for name, rows in records.items()}
         path, _, metadata = write_result(
@@ -156,7 +160,8 @@ def run(input_dir=INPUT_DIR, handover_dir=HANDOVER_DIR,
             {"status": "FAIL", "checks": [], "errors": [str(error)], "warnings": []},
             started_at, {"previous_successful_extraction": None,
                          "current_extraction": started_at, "full_load": full_load},
-            str(error), records=records, incremental={}, input_dir=input_dir,
+            str(error), records=records, incremental={}, import_dir=import_dir,
+            rejected_rows=rejected_rows,
         )
         return {"status": "REJECTED", "handover": str(path), "metadata": metadata}
     except Exception as error:
@@ -166,15 +171,16 @@ def run(input_dir=INPUT_DIR, handover_dir=HANDOVER_DIR,
             {"status": "FAIL", "checks": [], "errors": [str(error)], "warnings": []},
             started_at, {"previous_successful_extraction": None,
                          "current_extraction": started_at, "full_load": full_load},
-            str(error), records=records, incremental={}, input_dir=input_dir,
+            str(error), records=records, incremental={}, import_dir=import_dir,
+            rejected_rows=rejected_rows,
         )
         return {"status": "FAILED", "handover": str(path), "metadata": metadata}
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--no-export", action="store_true",
-                        help="Use existing CSV files instead of exporting from PostgreSQL")
+    parser.add_argument("--import-dir", default=str(IMPORT_DIR),
+                        help="Folder containing the required CSV imports (default: import)")
     parser.add_argument("--full", action="store_true",
                         help="Ignore the previous extraction boundary and hand over all validated records")
     parser.add_argument("--handover-dir", default=str(HANDOVER_DIR),
@@ -205,9 +211,9 @@ if __name__ == "__main__":
         )
         sys.exit(0)
     result = run(
+        import_dir=Path(args.import_dir),
         handover_dir=Path(args.handover_dir),
         checkpoint_file=Path(args.checkpoint_file),
-        export_source=not args.no_export,
         full_load=args.full,
     )
     print_terminal_summary(terminal_summary(result))

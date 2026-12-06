@@ -139,7 +139,7 @@ def detect_issues(records: dict[str, list[dict]]) -> list[dict]:
         next((row.get("purok_id") for row in puroks
               if normalize_space(row.get("purok_id")) == ""), "duplicate key"),
         purok_blank + purok_duplicates, len(puroks),
-        "Reject blank identifiers (C-01); quarantine duplicate keys (C-03)",
+        "Reject blank identifiers (C-01); exclude superseded duplicate keys (C-03)",
         blank=purok_blank, duplicates=purok_duplicates,
     ))
 
@@ -177,7 +177,7 @@ def detect_issues(records: dict[str, list[dict]]) -> list[dict]:
         next((row.get("resident_id") for row in residents
               if normalize_space(row.get("resident_id")) == ""), "duplicate key"),
         resident_blank + resident_duplicates, len(residents),
-        "Reject blank identifiers (C-01); quarantine duplicate keys (C-03)",
+        "Reject blank identifiers (C-01); exclude superseded duplicate keys (C-03)",
         blank=resident_blank, duplicates=resident_duplicates,
     ))
 
@@ -224,7 +224,7 @@ def detect_issues(records: dict[str, list[dict]]) -> list[dict]:
         next((row.get("condition_id") for row in conditions
               if normalize_space(row.get("condition_id")) == ""), "duplicate key"),
         condition_blank + condition_duplicates, len(conditions),
-        "Reject blank identifiers (C-01); quarantine duplicate keys (C-03)",
+        "Reject blank identifiers (C-01); exclude superseded duplicate keys (C-03)",
         blank=condition_blank, duplicates=condition_duplicates,
     ))
 
@@ -290,7 +290,7 @@ def detect_issues(records: dict[str, list[dict]]) -> list[dict]:
         next((row.get("schedule_id") for row in schedules
               if normalize_space(row.get("schedule_id")) == ""), "duplicate key"),
         schedule_blank + schedule_duplicates, len(schedules),
-        "Reject blank identifiers (C-01); quarantine duplicate keys (C-03)",
+        "Reject blank identifiers (C-01); exclude superseded duplicate keys (C-03)",
         blank=schedule_blank, duplicates=schedule_duplicates,
     ))
 

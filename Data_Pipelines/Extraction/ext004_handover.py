@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from ext001_extract import DATASETS
+from ext001_extract import DATASETS, EXCLUSIONS_DIR, QUARANTINE_DIR, dataset_paths
 
 HANDOVER_DATASETS = [
     "puroks",
@@ -102,11 +102,11 @@ def _handover_status(status):
     return "REJECTED"
 
 
-def _source_columns(input_dir, dataset):
-    """Return the source CSV header so an empty handover still has a schema."""
-    if input_dir is None:
+def _source_columns(import_dir, dataset):
+    """Return the imported CSV header so an empty handover still has a schema."""
+    if import_dir is None:
         return list(DATASETS[dataset][1])
-    path = Path(input_dir) / f"{dataset}.csv"
+    path = Path(import_dir) / f"{dataset}.csv"
     if not path.is_file():
         return list(DATASETS[dataset][1])
     with path.open(newline="", encoding="utf-8-sig") as handle:
@@ -136,7 +136,7 @@ def _batch_window(extraction_window):
     return None
 
 
-def write_handover(handover_dir, status, records, incremental, metadata, input_dir):
+def write_handover(handover_dir, status, records, incremental, metadata, import_dir):
     """Write the validated handover atomically.
 
     APPROVED and MANUAL REVIEW runs publish CSV files; a manual-review run is
@@ -164,6 +164,7 @@ def write_handover(handover_dir, status, records, incremental, metadata, input_d
         "records_read": metadata["records_read"],
         "records_extracted": handover_counts,
         "records_rejected": metadata["records_rejected"],
+        "records_excluded": metadata.get("records_excluded", {}),
         "reference_counts": {},
         "files": metadata["files"],
         "error_message": metadata.get("error_message"),
@@ -191,7 +192,7 @@ def write_handover(handover_dir, status, records, incremental, metadata, input_d
         _write_rows(
             temp / f"{dataset}.csv",
             incremental.get(dataset, []),
-            _source_columns(input_dir, dataset),
+            _source_columns(import_dir, dataset),
         )
 
     # Section 5: an incremental handover may not contain every parent, so
@@ -200,7 +201,7 @@ def write_handover(handover_dir, status, records, incremental, metadata, input_d
         _write_rows(
             temp / "reference" / f"{dataset}.csv",
             records.get(dataset, []),
-            _source_columns(input_dir, dataset),
+            _source_columns(import_dir, dataset),
         )
         document["reference_counts"][dataset] = len(records.get(dataset, []))
 
@@ -263,11 +264,11 @@ def _append_process_logs(log_dir, metadata, log_maintenance=None):
 
     for filename in metadata["files"] or ["extraction_run"]:
         dataset = Path(filename).stem
-        write_event(log_dir / "extract.log", "extract", "source_exported", {
+        write_event(log_dir / "extract.log", "extract", "source_imported", {
             "table_file_name": filename,
             "pipeline_stage": "Stage 1: Data Extraction",
             "source_system": "CitiCare: Barangay Gumamela Healthcare Monitoring System",
-            "source_database": "CitiCare PostgreSQL Database",
+            "source_database": "CitiCare CSV Import Folder",
             "file_format": "CSV",
             "extraction_type": "Incremental Batch Extraction",
             "extraction_tool": "Python",
@@ -275,6 +276,7 @@ def _append_process_logs(log_dir, metadata, log_maintenance=None):
             "records_read": metadata["records_read"].get(dataset, 0),
             "records_extracted": metadata["records_extracted"].get(dataset, 0),
             "records_rejected": metadata["records_rejected"].get(dataset, 0),
+            "records_excluded": metadata.get("records_excluded", {}).get(dataset, 0),
             "error_message_code": metadata["error_message"] or "NULL",
             **common,
         })
@@ -287,6 +289,7 @@ def _append_process_logs(log_dir, metadata, log_maintenance=None):
         "records_read": metadata["records_read"],
         "records_extracted": metadata["records_extracted"],
         "records_rejected": metadata["records_rejected"],
+        "records_excluded": metadata.get("records_excluded", {}),
         "error_message_code": metadata["error_message"] or "NULL",
         **common,
     })
@@ -320,6 +323,7 @@ def _append_process_logs(log_dir, metadata, log_maintenance=None):
         "table_file_names": ",".join(metadata["files"] or ["None"]),
         "records_extracted": metadata["records_extracted"],
         "records_rejected": metadata["records_rejected"],
+        "records_excluded": metadata.get("records_excluded", {}),
         "validation_status": validation.get("status"),
         "handover_status": metadata["handover_status"],
         "handover_directory": metadata.get("handover_directory"),
@@ -339,19 +343,83 @@ def _append_process_logs(log_dir, metadata, log_maintenance=None):
     })
 
 
+def _quarantine_import(import_dir, metadata, rejected_rows):
+    """Retain failed rows and individually rejected source files."""
+    directory = QUARANTINE_DIR / metadata["pipeline_run_id"]
+    directory.mkdir(parents=True)
+    files = []
+    unavailable = {}
+    checks = metadata["validation_results"]["checks"]
+    failed_files = {name for check in checks for name in check.get("failed_files", [])}
+    for check in checks:
+        unavailable.update(dict.fromkeys(check.get("missing_files", []), "FileNotFoundError"))
+    if import_dir is not None:
+        for source in dataset_paths(import_dir).values():
+            if source.name not in failed_files:
+                continue
+            target = directory / source.name
+            try:
+                shutil.copyfile(source, target)
+            except OSError as error:
+                target.unlink(missing_ok=True)
+                unavailable[source.name] = type(error).__name__
+            else:
+                files.append(source.name)
+    for dataset, rows in rejected_rows.items():
+        name = f"{dataset}.csv"
+        if name not in failed_files:
+            columns = [column for column in rows[0] if column is not None]
+            with (directory / name).open("w", newline="", encoding="utf-8") as handle:
+                writer = csv.writer(handle, lineterminator="\n")
+                writer.writerow(columns)
+                for row in rows:
+                    values = [row[column] for column in columns if row[column] is not None]
+                    writer.writerow(values + row.get(None, []))
+            files.append(name)
+    quarantine = {
+        "directory": str(directory),
+        "files": files,
+        "unavailable_files": unavailable,
+    }
+    (directory / "quarantine.json").write_text(
+        json.dumps({**metadata, "quarantine": quarantine}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return quarantine
+
+
+def _write_exclusions(run_id, extraction_window, exclusions):
+    path = EXCLUSIONS_DIR / run_id / "exclusions.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    counts = {name: len(rows) for name, rows in exclusions.items()}
+    path.write_text(
+        json.dumps({
+            "pipeline_run_id": run_id,
+            "reason": "AT_OR_BEFORE_EXTRACTION_CHECKPOINT",
+            "checkpoint": extraction_window["previous_successful_extraction"],
+            "source_record_numbers": exclusions,
+            "records_excluded": counts,
+        }, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return {"file": str(path), "records": sum(counts.values())}
+
+
 def write_result(handover_dir, status, records_read, records_extracted, validation,
                  started_at, extraction_window, error_message=None, records_rejected=None,
-                 records=None, incremental=None, input_dir=None):
+                 records=None, incremental=None, import_dir=None, rejected_rows=None,
+                 exclusions=None):
     """Create the approved handover and retain Stage 1 operational and audit logs."""
     ended_at = datetime.now(timezone.utc)
     started = datetime.fromisoformat(started_at.replace("Z", "+00:00"))
     duration_seconds = round((ended_at - started).total_seconds(), 3)
     run_id = f"CITICARE_EXT_{ended_at:%Y%m%d}_{uuid4().hex[:8]}"
     extracted = records_extracted or {name: 0 for name in records_read}
-    if records_rejected is None:
+    if status in ("REJECTED", "FAILED"):
+        extracted = {name: 0 for name in records_read}
+    if records_rejected is None or status in ("REJECTED", "FAILED"):
         records_rejected = {
-            name: max(int(records_read.get(name, 0)) - int(extracted.get(name, 0)), 0)
-            for name in records_read
+            name: len((rejected_rows or {}).get(name, [])) for name in records_read
         }
     metadata = {
         "pipeline_run_id": run_id,
@@ -363,13 +431,27 @@ def write_result(handover_dir, status, records_read, records_extracted, validati
         "records_read": records_read,
         "records_extracted": extracted,
         "records_rejected": records_rejected,
+        "records_excluded": {name: len((exclusions or {}).get(name, []))
+                             for name in records_read},
         "extraction_window": extraction_window,
         "validation_results": validation,
         "error_message": error_message,
         "extraction_duration_seconds": duration_seconds,
     }
+    metadata["handover_directory"] = str(Path(handover_dir))
+    QUARANTINE_DIR.mkdir(parents=True, exist_ok=True)
+    metadata["exclusions"] = _write_exclusions(run_id, extraction_window, exclusions or {})
+    if rejected_rows or status in ("REJECTED", "FAILED"):
+        metadata["quarantine"] = _quarantine_import(import_dir, metadata, rejected_rows or {})
+    reference_records = dict(records or {})
+    for name in REFERENCE_DATASETS:
+        rejected_ids = {id(row) for row in (rejected_rows or {}).get(name, [])}
+        if rejected_ids:
+            reference_records[name] = [
+                row for row in reference_records.get(name, []) if id(row) not in rejected_ids
+            ]
     handover_path = write_handover(
-        handover_dir, status, records or {}, incremental or {}, metadata, input_dir
+        handover_dir, status, reference_records, incremental or {}, metadata, import_dir
     )
     metadata["handover_directory"] = str(handover_path)
 

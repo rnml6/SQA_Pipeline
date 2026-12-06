@@ -21,6 +21,7 @@ from trn000_config import (
     OUTPUT_FILES,
     PROFILE_DIR,
     RULES_VERSION,
+    EXCLUSIONS_DIR,
     QUARANTINE_COLUMNS,
     QUARANTINE_DIR,
     REJECTION_RATE_LIMIT,
@@ -114,12 +115,16 @@ def build_metadata(context: dict, tables: dict, validation: dict, rules: dict) -
 
 
 def package(context: dict, tables: dict, validation: dict, profile: dict, rules: dict,
-            quarantine: list[dict], business_rules: dict, join_cardinality: dict) -> dict:
+            quarantine: list[dict], business_rules: dict, join_cardinality: dict,
+            exclusions: list[dict] | None = None) -> dict:
     """Publish the batch atomically, then write logs, metadata, and the manifest."""
     batch_id = context["batch_id"]
     run_id = context["run_id"]
     target = Path(OUTPUT_DIR) / batch_id
     temp = Path(OUTPUT_DIR) / f".tmp_{batch_id}"
+    quarantine_path = Path(QUARANTINE_DIR) / f"{batch_id}_{run_id}_quarantine.csv"
+    exclusions_path = Path(EXCLUSIONS_DIR) / f"{batch_id}_{run_id}_exclusions.csv"
+    exclusions = exclusions or []
 
     if temp.exists():
         shutil.rmtree(temp)
@@ -180,9 +185,10 @@ def package(context: dict, tables: dict, validation: dict, profile: dict, rules:
             "join_cardinality": join_cardinality,
             "reference_parent_counts": context.get("reference_counts", {}),
             "quarantine": {
-                "file": str(Path(QUARANTINE_DIR) / f"{batch_id}_quarantine.csv"),
+                "file": str(quarantine_path),
                 "records": len(quarantine),
             },
+            "exclusions": {"file": str(exclusions_path), "records": len(exclusions)},
             "schema": {
                 name: OUTPUT_FILES[name]["columns"] for name in DATASETS
             },
@@ -190,35 +196,30 @@ def package(context: dict, tables: dict, validation: dict, profile: dict, rules:
         }
         write_json(temp / "manifest.json", manifest)
 
-        (temp / "README.md").write_text(
-            "# CitiCare Stage 2 Transformation Output\n\n"
-            f"- batch_id: `{batch_id}`\n"
-            f"- run_id: `{run_id}`\n"
-            f"- parent_run_id: `{context['parent_run_id']}`\n"
-            f"- batch_window: `{context['batch_window']}`\n"
-            f"- decision: `{validation['decision']}`\n"
-            f"- handover_status: `{validation['handover_status']}`\n"
-            f"- code_version: `{CODE_VERSION}`\n"
-            f"- rules_version: `{RULES_VERSION}`\n\n"
-            "Do not load this package unless `handover_status` is `APPROVED`.\n",
-            encoding="utf-8",
-        )
+        _write_csv(quarantine_path, quarantine, QUARANTINE_COLUMNS)
+        exclusion_columns = [
+            "excluded_at" if column == "quarantined_at" else column
+            for column in QUARANTINE_COLUMNS
+        ]
+        _write_csv(exclusions_path, exclusions, exclusion_columns)
 
-        # Idempotent rerun: replace any previous attempt of the same batch.
+        # Keep the previous package recoverable until the replacement is installed.
+        backup = target.with_name(f".previous_{run_id}")
         if target.exists():
-            shutil.rmtree(target)
-        temp.rename(target)
+            target.rename(backup)
+        try:
+            temp.rename(target)
+        except OSError:
+            if backup.exists():
+                backup.rename(target)
+            raise
+        if backup.exists():
+            shutil.rmtree(backup, ignore_errors=True)
     except Exception:
         if temp.exists():
             shutil.rmtree(temp, ignore_errors=True)
         raise
 
-    # Section 9.1: rejected records are retained outside the published output.
-    _write_csv(
-        Path(QUARANTINE_DIR) / f"{batch_id}_quarantine.csv",
-        quarantine,
-        QUARANTINE_COLUMNS,
-    )
     write_json(Path(PROFILE_DIR) / f"profile_{batch_id}.json", profile)
 
     audit_dir = Path(AUDIT_DIR) / context["run_date"][:4]
@@ -241,6 +242,7 @@ def package(context: dict, tables: dict, validation: dict, profile: dict, rules:
             "records_modified": metadata["records_modified"],
             "rules_applied": metadata["rules_applied"],
             "quarantined": len(quarantine),
+            "duplicate_exclusions": len(exclusions),
             "decision": validation["decision"],
             "handover_status": validation["handover_status"],
             "code_version": CODE_VERSION,

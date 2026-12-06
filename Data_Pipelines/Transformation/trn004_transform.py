@@ -9,8 +9,8 @@ datasets themselves. This module:
 * projects retained records onto the contracted output columns,
 * validates the B-01 resident-to-purok join and its cardinality,
 * records that B-02, B-03 and B-04 have no approved output schema,
-* applies B-05 by keeping failed records out of the outputs while the
-  quarantine file preserves them with a rule ID and reason,
+* applies B-05 by keeping rejected records and superseded duplicates out of
+  the outputs and documenting their rule IDs and reasons,
 * records B-06 (cancelled schedules retained), B-07 (natural keys), and
   B-08 (no derived columns) as applied policies.
 """
@@ -133,9 +133,8 @@ def transform(records: dict[str, list[dict]], context: dict,
             "status": "APPLIED",
             "excluded_records": excluded_count,
             "detail": (
-                "Records that failed a mandatory rule are excluded from the "
-                "business-ready outputs and preserved in the quarantine file "
-                "with a rule ID and reason."
+                "Rejected records are documented in quarantine and superseded "
+                "duplicates in exclusions. Both files record the rule ID and reason."
             ),
         },
         "B-06": {

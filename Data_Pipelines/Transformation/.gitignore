@@ -1,5 +1,7 @@
 __pycache__/
 /output/
 /logs/
-/quarantine/
-/exclusions/
+/exclusion/*
+!/exclusion/.gitkeep
+/quarantine/*
+!/quarantine/.gitkeep

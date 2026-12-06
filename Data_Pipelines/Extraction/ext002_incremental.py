@@ -3,6 +3,7 @@
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+from uuid import uuid4
 
 from ext001_extract import TIMESTAMP_COLUMNS
 
@@ -25,12 +26,37 @@ def parse_timestamp(value):
     return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
 
 
-def filter_incremental(records, checkpoint_file):
-    checkpoint = Path(checkpoint_file)
-    previous_value = None
-    if checkpoint.exists():
-        previous_value = json.loads(checkpoint.read_text(encoding="utf-8")).get("last_successful_extraction")
-    previous = parse_timestamp(previous_value)
+class CheckpointError(RuntimeError):
+    """The saved extraction boundary cannot be trusted."""
+
+
+def read_checkpoint(checkpoint_file):
+    path = Path(checkpoint_file)
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise CheckpointError(f"Cannot read extraction checkpoint {path}: {exc}") from exc
+
+    previous = payload.get("last_successful_extraction") if isinstance(payload, dict) else None
+    if not isinstance(payload, dict) or (
+        previous not in (None, "") and (
+            not isinstance(previous, str) or parse_timestamp(previous) is None
+        )
+    ):
+        raise CheckpointError(f"Invalid extraction checkpoint boundary in {path}")
+    return previous or None
+
+
+def filter_incremental(records, checkpoint_file, exclusions=None, rejected_rows=None):
+    return select_incremental(
+        records, read_checkpoint(checkpoint_file), exclusions, rejected_rows,
+    )
+
+
+def select_incremental(records, checkpoint_boundary, exclusions=None, rejected_rows=None):
+    previous = parse_timestamp(checkpoint_boundary)
     warnings = []
     if previous is None:
         return records, warnings
@@ -44,12 +70,16 @@ def filter_incremental(records, checkpoint_file):
             continue
         selected = []
         invalid = 0
-        for row in rows:
+        for record_number, row in enumerate(rows, start=1):
             timestamp = parse_timestamp(row.get(column))
             if timestamp is None:
                 invalid += 1
+                if rejected_rows is not None:
+                    rejected_rows.setdefault(dataset, []).append(row)
             elif timestamp > previous:
                 selected.append(row)
+            elif exclusions is not None:
+                exclusions.setdefault(dataset, []).append(record_number)
         if invalid:
             warnings.append(f"{dataset}: {invalid} rows have invalid {column} timestamps")
         result[dataset] = selected
@@ -59,4 +89,12 @@ def filter_incremental(records, checkpoint_file):
 def save_checkpoint(checkpoint_file, timestamp, run_id):
     path = Path(checkpoint_file)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"last_successful_extraction": timestamp, "run_id": run_id}, indent=2), encoding="utf-8")
+    temp = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+    try:
+        temp.write_text(
+            json.dumps({"last_successful_extraction": timestamp, "run_id": run_id}, indent=2),
+            encoding="utf-8",
+        )
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)

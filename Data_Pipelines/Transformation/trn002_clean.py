@@ -3,7 +3,7 @@
 Rules implemented here (Section 3):
     C-01  required values             -> quarantine the affected record
     C-02  whitespace cleanup          -> trim/collapse and log the modification
-    C-03  duplicate identifiers       -> keep one deterministic survivor, quarantine
+    C-03  duplicate identifiers       -> keep one deterministic survivor, exclude
                                          every superseded record
     C-04  invalid values              -> quarantine with rule ID and reason
     C-05  orphan relationships        -> quarantine with the missing reference
@@ -270,8 +270,8 @@ _CLEANERS = {
 
 
 def _resolve_duplicates(dataset: str, rows: list[dict], context: dict,
-                        quarantine: list[dict], rules: Counter) -> tuple[list[dict], int]:
-    """C-03: keep the deterministic survivor and quarantine superseded records."""
+                        exclusions: list[dict], rules: Counter) -> tuple[list[dict], int]:
+    """C-03: keep the deterministic survivor and record superseded rows."""
     primary_key = DATASETS[dataset]["primary_key"]
     groups: dict[object, list[dict]] = {}
     for row in rows:
@@ -294,20 +294,23 @@ def _resolve_duplicates(dataset: str, rows: list[dict], context: dict,
         for row in group:
             if row is survivor:
                 continue
-            quarantine.append(quarantine_row(
+            exclusion = quarantine_row(
                 context, dataset, key, "C-03", primary_key, key,
                 "DUPLICATE_PRIMARY_KEY_SUPERSEDED",
                 f"{primary_key} {key} was superseded by the record retained under "
                 "C-03 (latest updated_at/created_at, then completeness, then "
                 "canonical value)",
-            ))
+            )
+            exclusion["excluded_at"] = exclusion.pop("quarantined_at")
+            exclusions.append(exclusion)
     return retained, duplicate_count
 
 
 def clean(records: dict[str, list[dict]], context: dict,
           reference: dict | None = None) -> dict:
-    """Return cleaned records, quarantine rows, and per-rule counters."""
+    """Return cleaned records, quarantine rows, exclusions, and per-rule counters."""
     quarantine: list[dict] = []
+    exclusions: list[dict] = []
     rules: Counter = Counter()
     rejected: Counter = Counter()
     duplicates: Counter = Counter()
@@ -328,7 +331,7 @@ def clean(records: dict[str, list[dict]], context: dict,
         cleaner = _CLEANERS[name]
         rows = cleaner(normalized[name], parents, context, quarantine, rules, rejected)
         rows, duplicate_count = _resolve_duplicates(
-            name, rows, context, quarantine, rules
+            name, rows, context, exclusions, rules
         )
         duplicates[name] = duplicate_count
         cleaned[name] = rows
@@ -350,6 +353,7 @@ def clean(records: dict[str, list[dict]], context: dict,
     return {
         "records": cleaned,
         "quarantine": quarantine,
+        "exclusions": exclusions,
         "rules": rules,
         "rejected": rejected,
         "duplicates": duplicates,

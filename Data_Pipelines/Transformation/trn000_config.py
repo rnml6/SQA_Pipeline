@@ -25,8 +25,6 @@ from pathlib import Path
 STAGE_DIR = Path(__file__).resolve().parent
 EXTRACTION_DIR = STAGE_DIR.parent / "Extraction"
 DEFAULT_INPUT_DIR = EXTRACTION_DIR / "data" / "handover"
-LEGACY_INPUT_DIR = EXTRACTION_DIR / "data" / "input"
-HANDOVER_CHECKPOINT = EXTRACTION_DIR / "data" / "checkpoint.json"
 
 OUTPUT_DIR = STAGE_DIR / "output"
 LOG_DIR = STAGE_DIR / "logs"
@@ -34,13 +32,7 @@ PROFILE_DIR = LOG_DIR / "profile"
 AUDIT_DIR = LOG_DIR / "audit"
 CHECKPOINT_DIR = LOG_DIR / "checkpoints"
 QUARANTINE_DIR = STAGE_DIR / "quarantine"
-
-
-def default_input_dir() -> Path:
-    """Prefer the approved Stage 1 handover; fall back to legacy staging."""
-    if (DEFAULT_INPUT_DIR / "handover.json").is_file():
-        return DEFAULT_INPUT_DIR
-    return LEGACY_INPUT_DIR
+EXCLUSIONS_DIR = STAGE_DIR / "exclusion"
 
 
 # Section 8.1: code and rule set versions.
@@ -339,13 +331,6 @@ def parse_iso_timestamp(value: object) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
-def previous_month(value: date) -> date:
-    year, month = value.year, value.month - 1
-    if month == 0:
-        year, month = year - 1, 12
-    return date(year, month, min(value.day, 28))
-
-
 def write_json(path: Path, payload: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, indent=2, default=str) + "\n", encoding="utf-8")
@@ -427,22 +412,40 @@ def read_handover(input_dir: Path) -> dict:
     including them.
     """
     input_dir = Path(input_dir)
-    metadata = None
     handover_file = input_dir / "handover.json"
-    if handover_file.is_file():
-        try:
-            metadata = json.loads(handover_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise HandoverError(
-                "HANDOVER_METADATA_INVALID", f"{handover_file}: {exc}"
-            ) from exc
-        status = metadata.get("handover_status") or metadata.get("extraction_status")
-        if status != "APPROVED":
-            raise HandoverError(
-                "HANDOVER_NOT_APPROVED",
-                f"Extraction handover status is {status or 'UNKNOWN'}; only "
-                "APPROVED data may be transformed.",
-            )
+    try:
+        metadata = json.loads(handover_file.read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        raise HandoverError(
+            "HANDOVER_METADATA_MISSING", f"Missing extraction handover: {handover_file}"
+        ) from exc
+    except (OSError, ValueError) as exc:
+        raise HandoverError(
+            "HANDOVER_METADATA_INVALID", f"{handover_file}: {exc}"
+        ) from exc
+    if not isinstance(metadata, dict):
+        raise HandoverError("HANDOVER_METADATA_INVALID", "Expected a handover object.")
+    status = metadata.get("handover_status")
+    if status != "APPROVED":
+        raise HandoverError(
+            "HANDOVER_NOT_APPROVED",
+            f"Extraction handover status is {status or 'UNKNOWN'}; only "
+            "APPROVED data may be transformed.",
+        )
+    if any(
+        not isinstance(metadata.get(key), str) or not metadata[key].strip()
+        for key in ("pipeline_run_id", "batch_window")
+    ):
+        raise HandoverError(
+            "HANDOVER_METADATA_INVALID", "Extraction run ID and batch window are required."
+        )
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", metadata["pipeline_run_id"]):
+        raise HandoverError("HANDOVER_METADATA_INVALID", "Invalid extraction run ID.")
+    extracted_counts = metadata.get("records_extracted")
+    if not isinstance(extracted_counts, dict):
+        raise HandoverError(
+            "HANDOVER_METADATA_INVALID", "Expected extraction counts by dataset."
+        )
 
     missing = [
         str(input_dir / spec["file"])
@@ -461,6 +464,12 @@ def read_handover(input_dir: Path) -> dict:
     for name in PROCESSING_ORDER:
         spec = DATASETS[name]
         columns, rows = _read_csv_dataset(input_dir / spec["file"], name)
+        expected = extracted_counts.get(name)
+        if type(expected) is not int or expected != len(rows):
+            raise HandoverError(
+                "HANDOVER_COUNT_MISMATCH",
+                f"{spec['file']}: handover declares {expected!r} rows; received {len(rows)}.",
+            )
         records[name] = rows
 
         known = set(spec["required"]) | set(spec["optional"])
@@ -484,7 +493,7 @@ def read_handover(input_dir: Path) -> dict:
         if path.is_file():
             _, reference[name] = _read_csv_dataset(path, name)
 
-    # Legacy staging or a full handover is its own parent reference.
+    # A full handover can provide its own parent reference.
     for name in ("puroks", "residents"):
         reference.setdefault(name, records[name])
 

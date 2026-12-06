@@ -1,4 +1,10 @@
-"""EXT-001: configure CitiCare PostgreSQL and extract required CSV datasets."""
+"""EXT-001: locate and read the CitiCare CSV datasets placed in the import folder.
+
+The extraction stage no longer connects to Supabase or any other database. The
+user supplies the required CSV exports in ``Data_Pipelines/Extraction/import``
+and this module verifies that they are present and readable before they are
+validated and handed over to the Transformation Stage.
+"""
 
 import csv
 import os
@@ -34,20 +40,92 @@ def _load_dotenv():
 
 _load_dotenv()
 
-DATA_DIR = Path(__file__).resolve().parent / "data"
-INPUT_DIR = Path(os.getenv("CITICARE_INPUT_DIR", str(DATA_DIR / "input")))
+STAGE_DIR = Path(__file__).resolve().parent
+DATA_DIR = STAGE_DIR / "data"
+QUARANTINE_DIR = STAGE_DIR / "quarantine"
+EXCLUSIONS_DIR = STAGE_DIR / "exclusion"
+IMPORT_DIR = Path(os.getenv("CITICARE_IMPORT_DIR", str(STAGE_DIR / "import")))
 HANDOVER_DIR = Path(os.getenv("CITICARE_HANDOVER_DIR", str(DATA_DIR / "handover")))
 CHECKPOINT_FILE = Path(
     os.getenv("CITICARE_CHECKPOINT_FILE", str(DATA_DIR / "checkpoint.json"))
 )
 
 
-def read_csv_datasets(input_dir=INPUT_DIR):
-    input_dir = Path(input_dir)
+def dataset_paths(import_dir=IMPORT_DIR):
+    """Return the expected CSV path for every required dataset."""
+    import_dir = Path(import_dir)
+    return {dataset: import_dir / f"{dataset}.csv" for dataset in DATASETS}
+
+
+def check_import_folder(import_dir=IMPORT_DIR):
+    """Section 3: confirm every required CSV is present and readable.
+
+    Returns a named validation check instead of raising so the failed check is
+    recorded in the extraction log and handover metadata.
+    """
+    check = {
+        "id": "source_file_availability",
+        "name": "Source File Availability",
+        "target": "CSV files in the import folder",
+        "purpose": "Verify that all source datasets are available and readable",
+        "severity": "Critical",
+        "criteria": (
+            f"{len(DATASETS)} of {len(DATASETS)} required CSV files exist in the "
+            "import folder and each opens as UTF-8 with a readable header"
+        ),
+        "status": "FAIL",
+        "detail": "",
+        "failed_files": [],
+        "missing_files": [],
+    }
+    import_dir = Path(import_dir)
+    if not import_dir.is_dir():
+        check["detail"] = f"Import folder not found: {import_dir}"
+        check["missing_files"] = [path.name for path in dataset_paths(import_dir).values()]
+        return check
+
+    paths = dataset_paths(import_dir)
+    issues = []
+    for path in paths.values():
+        if not path.is_file():
+            check["missing_files"].append(path.name)
+            issues.append(f"{path.name}: missing required file")
+            continue
+        try:
+            with path.open(newline="", encoding="utf-8-sig") as source:
+                header = next(csv.reader(source, strict=True), None)
+                if not header:
+                    raise ValueError("empty file or missing header")
+        except (OSError, csv.Error, ValueError) as error:
+            check["failed_files"].append(path.name)
+            issues.append(f"{path.name}: {type(error).__name__}: {error}")
+    if issues:
+        check["detail"] = "CitiCare CSV source errors:\n- " + "\n- ".join(issues)
+        return check
+
+    check["status"] = "PASS"
+    check["detail"] = (
+        f"All {len(DATASETS)} required CSV files are present and readable in "
+        f"{import_dir}."
+    )
+    return check
+
+
+class SourceFileError(RuntimeError):
+    """Raised when the Section 3 Source File Availability check fails."""
+
+    def __init__(self, check):
+        super().__init__(check["detail"])
+        self.check = check
+
+
+def read_csv_datasets(import_dir=IMPORT_DIR):
+    """Read the user-supplied CSV datasets from the import folder."""
+    import_dir = Path(import_dir)
     missing_files = [
-        str(input_dir / f"{dataset}.csv")
+        str(import_dir / f"{dataset}.csv")
         for dataset in DATASETS
-        if not (input_dir / f"{dataset}.csv").is_file()
+        if not (import_dir / f"{dataset}.csv").is_file()
     ]
     if missing_files:
         raise FileNotFoundError(
@@ -55,123 +133,27 @@ def read_csv_datasets(input_dir=INPUT_DIR):
         )
     records = {}
     for dataset, (_, required) in DATASETS.items():
-        path = Path(input_dir) / f"{dataset}.csv"
-        with path.open(newline="", encoding="utf-8-sig") as source:
-            reader = csv.DictReader(source)
-            missing = set(required) - set(reader.fieldnames or [])
-            if missing:
-                raise ValueError(f"{dataset}: missing columns {sorted(missing)}")
-            records[dataset] = list(reader)
-    return records
-
-
-CONNECT_TIMEOUT_SECONDS = 30
-
-
-def resolve_database_url(database_url=None):
-    """Return the configured PostgreSQL connection string."""
-    return (
-        database_url
-        or os.getenv("CITICARE_DATABASE_URL")
-        or os.getenv("SUPABASE_DB_URL")
-        or os.getenv("DATABASE_URL")
-    )
-
-
-class SourceConnectivityError(RuntimeError):
-    """Raised when the Section 3 Source Connectivity check fails."""
-
-    def __init__(self, check):
-        super().__init__(check["detail"])
-        self.check = check
-
-
-def check_source_connectivity(database_url=None, timeout=CONNECT_TIMEOUT_SECONDS):
-    """Section 3: confirm the source is reachable within the documented timeout.
-
-    Returns a named validation check instead of raising so the failed check is
-    recorded in the extraction log and handover metadata.
-    """
-    check = {
-        "id": "source_connectivity",
-        "name": "Source Connectivity",
-        "target": "PostgreSQL source and credentials",
-        "purpose": "Confirm the pipeline can reach and read the source",
-        "severity": "Critical",
-        "criteria": (
-            f"Connection is established within {timeout} seconds and a test "
-            "SELECT returns a result"
-        ),
-        "status": "FAIL",
-        "detail": "",
-    }
-    url = resolve_database_url(database_url)
-    if not url:
-        check["detail"] = (
-            "No PostgreSQL connection string configured. Set CITICARE_DATABASE_URL, "
-            "SUPABASE_DB_URL, or DATABASE_URL."
-        )
-        return check
-    try:
-        import psycopg
-        with psycopg.connect(url, connect_timeout=timeout) as connection:
-            with connection.cursor() as cursor:
-                cursor.execute("SELECT 1")
-                cursor.fetchone()
-    except Exception as error:  # recorded as a failed critical check
-        check["detail"] = f"{type(error).__name__}: {error}"
-        return check
-    check["status"] = "PASS"
-    check["detail"] = "Connection established and test SELECT returned a result."
-    return check
-
-
-def export_from_postgresql(database_url=None, output_dir=INPUT_DIR):
-    """Export the six source tables. Requires psycopg[binary]."""
-    database_url = resolve_database_url(database_url)
-    if not database_url:
-        if os.getenv("SUPABASE_URL"):
-            raise RuntimeError(
-                "SUPABASE_URL is an API URL. Set SUPABASE_DB_URL to the PostgreSQL "
-                "connection string from Supabase Dashboard > Connect > PostgreSQL"
-            )
-        raise RuntimeError("Set CITICARE_DATABASE_URL, SUPABASE_DB_URL, or DATABASE_URL before automatic export")
-    import psycopg
-
-    output_dir = Path(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        connection = psycopg.connect(database_url)
-    except psycopg.OperationalError as error:
-        raise RuntimeError(
-            "Could not connect to the CitiCare PostgreSQL source. Supabase direct "
-            "hosts (db.<project-ref>.supabase.co) are IPv6-only, so an IPv4-only "
-            "network must use the Supavisor pooler string from Supabase Dashboard > "
-            "Connect (postgresql://postgres.<project-ref>:<password>@"
-            "aws-1-<region>.pooler.supabase.com:5432/postgres). "
-            f"Original error: {error}"
-        ) from error
-    with connection:
-        for table, (_, columns) in DATASETS.items():
-            with connection.cursor() as cursor:
-                cursor.execute(
-                    "SELECT column_name FROM information_schema.columns "
-                    "WHERE table_schema = current_schema() AND table_name = %s",
-                    (table,),
-                )
-                available = {row[0] for row in cursor.fetchall()}
-                missing = set(columns) - available
+        path = Path(import_dir) / f"{dataset}.csv"
+        try:
+            with path.open(newline="", encoding="utf-8-sig") as source:
+                reader = csv.DictReader(source, strict=True)
+                columns = reader.fieldnames or []
+                if len(columns) != len(set(columns)):
+                    raise ValueError("duplicate column names")
+                missing = set(required) - set(columns)
                 if missing:
-                    raise ValueError(f"{table}: source columns missing {sorted(missing)}")
-                optional_timestamps = [
-                    name for name in TIMESTAMP_COLUMNS[table]
-                    if name in available and name not in columns
-                ]
-                export_columns = list(columns) + optional_timestamps
-                where_clause = " WHERE resident_id IS NOT NULL" if table == "schedules" else ""
-                cursor.execute(f"SELECT {', '.join(export_columns)} FROM {table}{where_clause}")
-                rows = cursor.fetchall()
-            with (output_dir / f"{table}.csv").open("w", newline="", encoding="utf-8") as target:
-                writer = csv.writer(target)
-                writer.writerow(export_columns)
-                writer.writerows(rows)
+                    raise ValueError(f"missing columns {sorted(missing)}")
+                records[dataset] = list(reader)
+        except (OSError, csv.Error, ValueError) as error:
+            raise SourceFileError({
+                "id": "source_file_read",
+                "name": "Source File Read",
+                "target": path.name,
+                "purpose": "Verify the source dataset can be parsed",
+                "severity": "Critical",
+                "criteria": "Readable CSV with the required columns",
+                "status": "FAIL",
+                "detail": f"{path.name}: {error}",
+                "failed_files": [path.name],
+            }) from error
+    return records

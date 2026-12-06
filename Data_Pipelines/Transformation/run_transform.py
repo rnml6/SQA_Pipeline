@@ -28,7 +28,8 @@ from uuid import uuid4
 
 from trn000_config import (
     CODE_VERSION,
-    HANDOVER_CHECKPOINT,
+    DATASETS,
+    DEFAULT_INPUT_DIR,
     LOG_DIR,
     OUTPUT_DIR,
     PROCESSING_ORDER,
@@ -36,10 +37,9 @@ from trn000_config import (
     HandoverError,
     append_event,
     approved_reference_keys,
-    default_input_dir,
     iso_timestamp,
-    previous_month,
     read_handover,
+    to_int,
     utc_now,
     write_json,
 )
@@ -57,16 +57,6 @@ EXIT_CODES = {
 }
 
 
-def _read_checkpoint() -> dict:
-    path = Path(HANDOVER_CHECKPOINT)
-    if not path.is_file():
-        return {}
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-
-
 def _parent_suffix(parent_run_id: str) -> str:
     suffix = parent_run_id.rsplit("_", 1)[-1]
     return suffix or uuid4().hex[:8]
@@ -77,46 +67,15 @@ def build_context(input_dir: Path, run_date: date | None = None,
                   batch_window: str | None = None,
                   handover: dict | None = None) -> dict:
     """Resolve the actual extraction run ID and batch window from the handover."""
-    checkpoint = _read_checkpoint()
-    handover_metadata = (handover or {}).get("metadata") or {}
-    resolved_parent = (
-        parent_run_id
-        or handover_metadata.get("pipeline_run_id")
-        or checkpoint.get("run_id")
-    )
-    if not resolved_parent:
+    metadata = (handover or {}).get("metadata") or {}
+    resolved_parent = metadata["pipeline_run_id"]
+    window = metadata["batch_window"]
+    if (parent_run_id is not None and parent_run_id != resolved_parent
+            or batch_window is not None and batch_window != window):
         raise HandoverError(
-            "HANDOVER_METADATA_MISSING",
-            "No extraction run ID found in the handover. Provide --parent-run-id "
-            "or restore the extraction checkpoint.",
+            "HANDOVER_LINEAGE_MISMATCH",
+            "The supplied extraction run ID and batch window must match the approved handover.",
         )
-
-    last_extraction = (
-        handover_metadata.get("extraction_end_timestamp")
-        or checkpoint.get("last_successful_extraction")
-    )
-    if last_extraction:
-        try:
-            batch_end = date.fromisoformat(str(last_extraction)[:10])
-        except ValueError:
-            batch_end = run_date or date.today()
-    else:
-        batch_end = run_date or date.today()
-
-    if batch_window:
-        window = batch_window
-        window_source = "cli"
-    elif handover_metadata.get("batch_window"):
-        window = str(handover_metadata["batch_window"])
-        window_source = "handover"
-    elif checkpoint.get("batch_window"):
-        window = str(checkpoint["batch_window"])
-        window_source = "checkpoint"
-    else:
-        window_start = checkpoint.get("window_start") or previous_month(batch_end).isoformat()
-        window_end = checkpoint.get("window_end") or batch_end.isoformat()
-        window = f"{window_start} to {window_end}"
-        window_source = "derived_from_checkpoint"
 
     started = utc_now()
     run_day = run_date or started.date()
@@ -126,11 +85,10 @@ def build_context(input_dir: Path, run_date: date | None = None,
         "input_dir": str(input_dir),
         "parent_run_id": str(resolved_parent),
         "batch_id": f"BATCH_{suffix}",
-        "run_id": f"CITICARE_TRANS_{run_day:%Y%m%d}_{suffix}",
+        "run_id": f"CITICARE_TRANS_{run_day:%Y%m%d}_{suffix}_{uuid4().hex[:8]}",
         "run_date": run_day.isoformat(),
-        "batch_end": batch_end.isoformat(),
         "batch_window": window,
-        "batch_window_source": window_source,
+        "batch_window_source": "handover",
         "start_timestamp": iso_timestamp(started),
     }
 
@@ -190,7 +148,7 @@ def run(input_dir: Path | None = None, run_date: date | None = None,
     context: dict | None = None
 
     try:
-        input_dir = Path(input_dir) if input_dir is not None else default_input_dir()
+        input_dir = Path(input_dir) if input_dir is not None else DEFAULT_INPUT_DIR
         handover = read_handover(input_dir)
         context = build_context(
             input_dir, run_date=run_date, parent_run_id=parent_run_id,
@@ -203,10 +161,7 @@ def run(input_dir: Path | None = None, run_date: date | None = None,
         context["records_read"] = {
             name: len(records[name]) for name in PROCESSING_ORDER
         }
-        context["reference_counts"] = {
-            name: len(approved_reference_keys(reference, name))
-            for name in ("puroks", "residents")
-        }
+        context["reference_counts"] = {}
 
         prof = profile(records, schema, context)
         write_json(
@@ -215,6 +170,15 @@ def run(input_dir: Path | None = None, run_date: date | None = None,
 
         cleaned = clean(records, context, reference)
         standardized = standardize(cleaned["records"], context)
+
+        # Current parent records take precedence over the incremental lookup.
+        for name in ("puroks", "residents"):
+            key = DATASETS[name]["primary_key"]
+            batch_keys = {to_int(row.get(key)) for row in records[name]}
+            reference[name] = [
+                row for row in reference[name] if to_int(row.get(key)) not in batch_keys
+            ]
+            context["reference_counts"][name] = len(approved_reference_keys(reference, name))
 
         rejected = Counter(cleaned["rejected"]) + Counter(standardized["rejected"])
         duplicates = Counter(cleaned["duplicates"])
@@ -260,6 +224,7 @@ def run(input_dir: Path | None = None, run_date: date | None = None,
             quarantine,
             transformed["business_rules"],
             transformed["join_cardinality"],
+            exclusions=cleaned["exclusions"],
         )
 
         return {
@@ -269,6 +234,7 @@ def run(input_dir: Path | None = None, run_date: date | None = None,
             "manifest": manifest,
             "rules": rules,
             "quarantine": quarantine,
+            "exclusions": cleaned["exclusions"],
         }
     except Exception as exc:
         _write_failure(context, started, exc)
@@ -373,14 +339,13 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="CitiCare Stage 2 transformation")
     parser.add_argument("--input-dir", default=None,
                         help="Approved Stage 1 handover directory (default: "
-                             "Extraction/data/handover; legacy fallback: "
-                             "Extraction/data/input)")
+                             "Extraction/data/handover)")
     parser.add_argument("--run-date", default=None,
                         help="Override the run date (YYYY-MM-DD) for a reproducible batch")
     parser.add_argument("--parent-run-id", default=None,
-                        help="Override the extraction run ID recorded in the handover")
+                        help="Require this extraction run ID in the handover")
     parser.add_argument("--batch-window", default=None,
-                        help="Override the monthly extraction window recorded in the handover")
+                        help="Require this batch window in the handover")
     parser.add_argument("--approve", metavar="BATCH_ID", default=None,
                         help="Record authorized manual approval for a held batch")
     parser.add_argument("--reviewer", default=None, help="Reviewer name for --approve")
